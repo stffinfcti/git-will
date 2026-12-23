@@ -10,7 +10,7 @@
  *  - Danger files (bus-factor-1 files with ≥ 85% single-author share)
  *
  * Modes:
- *  - blame (default): accurate line ownership via git blame --use-mailmap
+ *  - blame (default): accurate line ownership via git blame (honors .mailmap)
  *  - fast: approximate ownership via git log --numstat (better for huge repos)
  *
  * Pure git commands, zero dependencies. All analysis is local and offline.
@@ -68,19 +68,9 @@ async function gitAsync(repoDir, args) {
   }
 }
 
-/**
- * Run blame with mailmap when supported; fall back if the flag is unknown.
- * Git ≥ 2.23 understands --use-mailmap on blame.
- */
-async function blamePorcelain(repoDir, file) {
-  try {
-    return await gitAsync(repoDir, ["blame", "HEAD", "--use-mailmap", "--line-porcelain", "--", file]);
-  } catch (err) {
-    if (/use-mailmap|unknown option|invalid option/i.test(err.message)) {
-      return await gitAsync(repoDir, ["blame", "HEAD", "--line-porcelain", "--", file]);
-    }
-    throw err;
-  }
+/** Blame a file at HEAD. git blame applies .mailmap on its own; it has no flag for it. */
+function blamePorcelain(repoDir, file) {
+  return gitAsync(repoDir, ["blame", "HEAD", "--line-porcelain", "--", file]);
 }
 
 function isRepo(repoDir) {
@@ -181,17 +171,22 @@ function parseBlamePorcelain(text) {
   return { counts, total };
 }
 
+/** Tracked paths under repoDir, relative to it. */
+function listTracked(repoDir) {
+  return git(repoDir, ["ls-files", "-z"]).split("\0").filter(Boolean);
+}
+
 /**
  * Build a per-file line-ownership map using git blame (parallel, capped).
- * Honors .mailmap via --use-mailmap when available.
+ * Honors .mailmap.
  */
 async function blameOwnership(repoDir) {
-  const tracked = git(repoDir, ["ls-files", "-z"]).split("\0").filter(Boolean);
+  const tracked = listTracked(repoDir);
   const files = tracked.filter((f) => !shouldSkipFile(f));
   const ownership = {};
   const skipped = tracked.length - files.length;
 
-  await mapPool(
+  const parsed = await mapPool(
     files,
     BLAME_CONCURRENCY,
     async (file) => {
@@ -201,70 +196,76 @@ async function blameOwnership(repoDir) {
         // produce a phantom "Not Committed Yet" author.
         text = await blamePorcelain(repoDir, file);
       } catch {
-        return; // binary or unblamable — skip
+        return null; // binary or unblamable — skip
       }
-      const parsed = parseBlamePorcelain(text);
-      if (parsed) ownership[file] = parsed;
+      return parseBlamePorcelain(text);
     },
     reportBlameProgress
   );
+  // Fill in file order, not completion order, so repeated scans give the same output.
+  files.forEach((file, i) => {
+    if (parsed[i]) ownership[file] = parsed[i];
+  });
 
   return { ownership, skippedFiles: skipped };
 }
 
 /**
  * Fast approximate ownership from git log --numstat (added lines per author/file).
- * Less accurate than blame, much faster on large repos. Honors mailmap when possible.
+ * Less accurate than blame, much faster on large repos. Honors .mailmap.
+ *
+ * Only files that are still tracked count. Lines added before a rename are
+ * credited to the file's current path.
  */
 function numstatOwnership(repoDir) {
-  let raw;
-  try {
-    raw = git(repoDir, [
-      "log",
-      "HEAD",
-      "--use-mailmap",
-      "--numstat",
-      "--pretty=format:AUTHOR\t%aN\t%aE",
-    ]);
-  } catch (err) {
-    if (/use-mailmap|unknown option|invalid option/i.test(err.message)) {
-      raw = git(repoDir, ["log", "HEAD", "--numstat", "--pretty=format:AUTHOR\t%aN\t%aE"]);
-    } else {
-      throw err;
-    }
-  }
+  const tracked = listTracked(repoDir);
+  const files = new Set(tracked.filter((f) => !shouldSkipFile(f)));
+  // -z keeps paths unquoted; --relative matches the paths ls-files gives in a subdirectory.
+  const raw = git(repoDir, [
+    "log",
+    "HEAD",
+    "--use-mailmap",
+    "-M",
+    "-z",
+    "--relative",
+    "--numstat",
+    "--pretty=format:AUTHOR\t%aN\t%aE",
+  ]);
 
   const ownership = {};
+  const currentPath = new Map(); // old path -> path today (log runs newest first)
   let currentAuthor = "unknown";
-  let trackedApprox = 0;
 
-  for (const line of raw.split("\n")) {
-    if (!line) continue;
-    if (line.startsWith("AUTHOR\t")) {
-      const parts = line.split("\t");
-      currentAuthor = normalizeAuthor(parts[1] || "", parts[2] || "");
-      continue;
+  const tokens = raw.split("\0");
+  for (let i = 0; i < tokens.length; i++) {
+    let token = tokens[i];
+    if (token.startsWith("AUTHOR\t")) {
+      // The commit's first numstat entry follows its header after a newline.
+      const [header, ...rest] = token.split("\n");
+      const [, name, email] = header.split("\t");
+      currentAuthor = normalizeAuthor(name, email);
+      token = rest.join("\n");
     }
-    // numstat: adds \t dels \t path  (binary: - \t - \t path)
-    const tab1 = line.indexOf("\t");
-    const tab2 = tab1 === -1 ? -1 : line.indexOf("\t", tab1 + 1);
-    if (tab1 === -1 || tab2 === -1) continue;
-    const addsStr = line.slice(0, tab1);
-    const file = line.slice(tab2 + 1);
-    if (!file || addsStr === "-") continue;
-    if (shouldSkipFile(file)) continue;
-    const adds = parseInt(addsStr, 10);
-    if (!Number.isFinite(adds) || adds <= 0) continue;
-    if (!ownership[file]) {
-      ownership[file] = { counts: {}, total: 0 };
-      trackedApprox++;
+    // adds \t dels \t path, or for a rename: adds \t dels \t NUL old NUL new
+    const match = token.match(/^(\d+|-)\t(?:\d+|-)\t([\s\S]*)$/);
+    if (!match) continue;
+    let file = match[2];
+    if (file === "") {
+      const oldPath = tokens[++i];
+      const newPath = tokens[++i];
+      file = currentPath.get(newPath) || newPath;
+      currentPath.set(oldPath, file);
+    } else {
+      file = currentPath.get(file) || file;
     }
+    const adds = parseInt(match[1], 10); // NaN for binary files ("-")
+    if (!(adds > 0) || !files.has(file)) continue;
+    if (!ownership[file]) ownership[file] = { counts: {}, total: 0 };
     ownership[file].counts[currentAuthor] = (ownership[file].counts[currentAuthor] || 0) + adds;
     ownership[file].total += adds;
   }
 
-  // skippedFiles unknown precisely in fast mode — report 0 (we never listed all tracked)
-  return { ownership, skippedFiles: 0 };
+  return { ownership, skippedFiles: tracked.length - files.size };
 }
 
 /**

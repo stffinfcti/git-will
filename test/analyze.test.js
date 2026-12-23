@@ -8,6 +8,7 @@ const os = require("os");
 const path = require("path");
 const {
   analyze,
+  blameOwnership,
   normalizeAuthor,
   stripMailAngles,
   estimateRepoBusFactor,
@@ -267,6 +268,60 @@ test("analyze --fast mode returns numstat ownership", async () => {
   assert.strictEqual(cli.status, 0, cli.stderr);
   const json = JSON.parse(cli.stdout);
   assert.strictEqual(json.meta.mode, "fast");
+});
+
+/** Repo with a deleted file, a renamed file, a non-ASCII name and a subdirectory. */
+function makeHistoryRepo() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "git-will-history-"));
+  const run = (args) =>
+    execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  const lines = (prefix, n) => Array.from({ length: n }, (_, i) => `${prefix} ${i}\n`).join("");
+  run(["init", "-q"]);
+  run(["config", "user.name", "Alice"]);
+  run(["config", "user.email", "alice@example.com"]);
+  fs.writeFileSync(path.join(dir, "deleted.js"), lines("deleted", 50));
+  fs.writeFileSync(path.join(dir, "first.js"), lines("moved", 40));
+  fs.writeFileSync(path.join(dir, "café.js"), lines("cafe", 30));
+  run(["add", "."]);
+  run(["commit", "-q", "-m", "one"]);
+  run(["mv", "first.js", "second.js"]);
+  run(["commit", "-q", "-m", "two"]);
+  fs.mkdirSync(path.join(dir, "lib"));
+  run(["mv", "second.js", "lib/final.js"]);
+  run(["rm", "-q", "deleted.js"]);
+  run(["commit", "-q", "-m", "three"]);
+  fs.appendFileSync(path.join(dir, "lib", "final.js"), lines("added", 5));
+  run(["commit", "-q", "-am", "four"]);
+  return dir;
+}
+
+test("--fast counts only tracked files and follows renames", async () => {
+  const dir = makeHistoryRepo();
+  const fast = await analyze(dir, { mode: "fast" });
+  const files = Object.fromEntries(fast.lonelyFiles.map((f) => [f.file, f.total]));
+  assert.deepStrictEqual(files, { "lib/final.js": 45, "café.js": 30 });
+
+  // Nothing here was rewritten, so the approximation should equal blame.
+  const blame = await analyze(dir);
+  assert.deepStrictEqual(fast.totals, blame.totals);
+});
+
+test("--fast reports paths relative to the scanned subdirectory", async () => {
+  const sub = path.join(makeHistoryRepo(), "lib");
+  const fast = await analyze(sub, { mode: "fast" });
+  const blame = await analyze(sub);
+  assert.deepStrictEqual(fast.lonelyFiles.map((f) => f.file), ["final.js"]);
+  assert.deepStrictEqual(blame.lonelyFiles.map((f) => f.file), ["final.js"]);
+});
+
+test("blame results keep file order regardless of which blame finishes first", async () => {
+  const dir = makeFixtureRepo();
+  // Large first file: its blame finishes last.
+  fs.writeFileSync(path.join(dir, "aaa.js"), "x\n".repeat(50000));
+  execFileSync("git", ["add", "."], { cwd: dir });
+  execFileSync("git", ["commit", "-q", "-m", "big"], { cwd: dir });
+  const { ownership } = await blameOwnership(dir);
+  assert.deepStrictEqual(Object.keys(ownership), ["aaa.js", "alpha.js", "beta.js", "gamma.js"]);
 });
 
 test("--dir analyzes a repo without cd", () => {
